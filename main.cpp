@@ -43,6 +43,7 @@ constexpr Map map[]={
     {PSP_CTRL_RTRIGGER,0x2a},
     {PSP_CTRL_START,0x01},   // pause / back
     {PSP_CTRL_SELECT,0x1c},
+    {PSP_CTRL_SQUARE,0x1d},  // Ctrl: skip dialogue
     {PSP_CTRL_UP,0xc8},{PSP_CTRL_DOWN,0xd0},{PSP_CTRL_LEFT,0xcb},{PSP_CTRL_RIGHT,0xcd},
 };
 unsigned held_scans[256];

@@ -44,7 +44,7 @@ public:
     SDL_Window* native_window()const{return nullptr;} // the PSP has no window
     int version;Resolve resolve;void* owner;
 private:
-    struct Texture {u32 version=~0u,width=0,height=0;void* data=nullptr;};
+    struct Texture {u32 version=~0u,width=0,height=0;void* data=nullptr;u32 lastUsed=0,bytes=0;};
     std::map<u32,Texture> textures;
     std::array<float,256> alphaBoundaries{};
     std::string failure;
@@ -52,7 +52,9 @@ private:
     float scale=1.f,offsetX=0.f;
     // Draws to any surface other than the screen need render-to-texture, which
     // is not implemented yet; they are counted and logged once.
-    u32 skippedTargets=0,skippedPrimitives=0,skippedCombiners=0;
+    u32 skippedTargets=0,skippedPrimitives=0,skippedCombiners=0,skippedClears=0,skippedCopies=0,skippedResamples=0,skippedArena=0;
+    u32 frameIndex=1,textureBytes=0;   // LRU clock and total texture RAM in use
+    void evict_textures();
     // Batching: the game's own batching (draw_batch) is passed straight through.
     void begin_frame();
     void issue(const State&,Topology,u32 count,const void* data,u32 stride,const void* index,IndexType,const void* instance,u32 instanceBytes);

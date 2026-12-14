@@ -16,6 +16,7 @@
 #include <pspgum.h>
 #include <psputils.h>
 #include <malloc.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -72,6 +73,16 @@ int gu_equation(BlendEquation e){
     switch(e){case BlendEquation::Subtract:return GU_SUBTRACT;case BlendEquation::ReverseSubtract:return GU_REVERSE_SUBTRACT;
     case BlendEquation::Minimum:return GU_MIN;case BlendEquation::Maximum:return GU_MAX;default:return GU_ADD;}
 }
+// Texture storage. 4444 halves RAM versus 8888 (define TH14_TEX_8888 to get full quality back).
+#ifdef TH14_TEX_8888
+constexpr int TEX_PSM=GU_PSM_8888;constexpr u32 TEX_BPP=4;
+inline void store_texel(void* base,size_t i,u32 r,u32 g,u32 b,u32 a){u8* o=static_cast<u8*>(base)+i*4;o[0]=u8(r);o[1]=u8(g);o[2]=u8(b);o[3]=u8(a);}
+#else
+constexpr int TEX_PSM=GU_PSM_4444;constexpr u32 TEX_BPP=2;
+inline void store_texel(void* base,size_t i,u32 r,u32 g,u32 b,u32 a){
+    static_cast<uint16_t*>(base)[i]=uint16_t(((r*15+127)/255)|(((g*15+127)/255)<<4)|(((b*15+127)/255)<<8)|(((a*15+127)/255)<<12));}
+#endif
+constexpr u32 TEX_BUDGET=12u<<20;   // evict least-recently-used textures above this (tune on device)
 // One source pixel as RGBA, any format the game's surfaces use.
 void fetch(const Surface& s,u32 x,u32 y,u8& r,u8& g,u8& b,u8& a){
     const u8* p=s.data+size_t(y)*s.pitch;r=g=b=0;a=255;uint16_t n;
@@ -139,23 +150,37 @@ Renderer::Texture* Renderer::upload(u32 handle){
     const auto s=resolve(owner,handle);
     if(!s.handle||!s.width||!s.height||!s.data)return nullptr;
     auto& t=textures[handle];
-    if(t.version==s.version&&t.data)return &t;
+    if(t.version==s.version&&t.data){t.lastUsed=frameIndex;return &t;}
     const u32 pw=pow2(s.width),ph=pow2(s.height);
-    if(!t.data||t.width!=pw||t.height!=ph){std::free(t.data);t.data=memalign(16,size_t(pw)*ph*4);t.width=pw;t.height=ph;}
+    if(!t.data||t.width!=pw||t.height!=ph){
+        std::free(t.data);textureBytes-=t.bytes;
+        t.bytes=pw*ph*TEX_BPP;t.data=memalign(16,t.bytes);t.width=pw;t.height=ph;
+        if(t.data)textureBytes+=t.bytes;else t.bytes=0;
+    }
     if(!t.data){t.version=~0u;return nullptr;}
-    auto* out=static_cast<u8*>(t.data);
-    // Stretch (box filter when shrinking) the surface onto the power-of-two texture. UVs stay normalised.
+    // Stretch (box filter when shrinking) onto the power-of-two texture. Column spans are computed once.
+    static u32 xs0[512],xs1[512];
+    for(u32 x=0;x<pw;++x){xs0[x]=u32(u64(x)*s.width/pw);xs1[x]=std::max(xs0[x]+1,u32(u64(x+1)*s.width/pw));}
     for(u32 y=0;y<ph;++y){
         const u32 y0=u32(u64(y)*s.height/ph),y1=std::max(y0+1,u32(u64(y+1)*s.height/ph));
         for(u32 x=0;x<pw;++x){
-            const u32 x0=u32(u64(x)*s.width/pw),x1=std::max(x0+1,u32(u64(x+1)*s.width/pw));
             u32 sr=0,sg=0,sb=0,sa=0,n=0;u8 r,g,b,a;
-            for(u32 yy=y0;yy<y1&&yy<s.height;++yy)for(u32 xx=x0;xx<x1&&xx<s.width;++xx){fetch(s,xx,yy,r,g,b,a);sr+=r;sg+=g;sb+=b;sa+=a;++n;}
-            if(!n)n=1;u8* o=out+(size_t(y)*pw+x)*4;o[0]=u8(sr/n);o[1]=u8(sg/n);o[2]=u8(sb/n);o[3]=u8(sa/n);
+            for(u32 yy=y0;yy<y1&&yy<s.height;++yy)for(u32 xx=xs0[x];xx<xs1[x]&&xx<s.width;++xx){fetch(s,xx,yy,r,g,b,a);sr+=r;sg+=g;sb+=b;sa+=a;++n;}
+            if(!n)n=1;store_texel(t.data,size_t(y)*pw+x,sr/n,sg/n,sb/n,sa/n);
         }
     }
-    sceKernelDcacheWritebackRange(t.data,pw*ph*4);
-    stats.uploadBytes+=s.size;t.version=s.version;return &t;
+    sceKernelDcacheWritebackRange(t.data,t.bytes);
+    stats.uploadBytes+=s.size;t.version=s.version;t.lastUsed=frameIndex;return &t;
+}
+// Called only when the GE is idle (after sceGuSync). Never evicts anything used this frame.
+void Renderer::evict_textures(){
+    while(textureBytes>TEX_BUDGET){
+        auto victim=textures.end();
+        for(auto it=textures.begin();it!=textures.end();++it)
+            if(it->second.data&&it->second.lastUsed<frameIndex&&(victim==textures.end()||it->second.lastUsed<victim->second.lastUsed))victim=it;
+        if(victim==textures.end())break;
+        textureBytes-=victim->second.bytes;std::free(victim->second.data);textures.erase(victim);
+    }
 }
 void Renderer::prepare(u32 h){if(h!=SCREEN)upload(h);}
 
@@ -207,7 +232,7 @@ void Renderer::issue(const State& d,Topology primitive,u32 count,const void* dat
     Texture* tex=hasUv&&d.texture?upload(d.texture):nullptr;
     const bool textured=tex!=nullptr;
     apply_state(d,!screen,textured);
-    if(textured){sceGuTexMode(GU_PSM_8888,0,0,0);sceGuTexImage(0,int(tex->width),int(tex->height),int(tex->width),tex->data);++stats.textureBinds;}
+    if(textured){sceGuTexMode(TEX_PSM,0,0,0);sceGuTexImage(0,int(tex->width),int(tex->height),int(tex->width),tex->data);++stats.textureBinds;}
 
     // Build the triangle list in GE vertex layout.
     const u32 vertices=vertex_count(primitive,count);
@@ -222,6 +247,8 @@ void Renderer::issue(const State& d,Topology primitive,u32 count,const void* dat
     const bool useFactor=d.pipeline.color.first.source==ArgumentSource::Factor||d.pipeline.color.second.source==ArgumentSource::Factor||
                          d.pipeline.alpha.first.source==ArgumentSource::Factor||d.pipeline.alpha.second.source==ArgumentSource::Factor;
     const u32 instances=instance?instanceBytes/68:1;
+    // GE through mode (screen vertices) takes UVs in texels, not 0..1.
+    const float uScale=(screen&&tex)?float(tex->width):1.f,vScale=(screen&&tex)?float(tex->height):1.f;
     for(u32 inst=0;inst<instances;++inst){
         u32 factor=d.pipeline.textureFactor;
         if(instance){
@@ -230,7 +257,7 @@ void Renderer::issue(const State& d,Topology primitive,u32 count,const void* dat
             sceGumMatrixMode(GU_MODEL);sceGumLoadMatrix(reinterpret_cast<const ScePspFMatrix4*>(rec));
         }else if(!screen){sceGumMatrixMode(GU_MODEL);sceGumLoadMatrix(reinterpret_cast<const ScePspFMatrix4*>(d.matrix[0].data()));}
         const u32 bytes=outVertices*sizeof(GuVertex);
-        if(arenaUsed+bytes>ARENA_BYTES){log_once(skippedPrimitives,"vertex arena full (frame dropped geometry)");return;}
+        if(arenaUsed+bytes>ARENA_BYTES){log_once(skippedArena,"vertex arena full (frame dropped geometry)");return;}
         auto* out=reinterpret_cast<GuVertex*>(arena+arenaUsed);arenaUsed+=(bytes+63)&~63u;
         u32 o=0;
         for(u32 t=0;t<triangles;++t){
@@ -245,7 +272,7 @@ void Renderer::issue(const State& d,Topology primitive,u32 count,const void* dat
                 u32 color=0xffffffffu;
                 if(useFactor)color=abgr(factor);else if(hasColor){std::memcpy(&color,v+d.layout.diffuse,4);color=abgr(color);}
                 g.color=color;
-                if(hasUv){std::memcpy(&g.u,v+d.layout.uv,8);}else{g.u=g.v=0;}
+                if(hasUv){std::memcpy(&g.u,v+d.layout.uv,8);g.u*=uScale;g.v*=vScale;}else{g.u=g.v=0;}
                 if(screen){
                     g.x=offsetX+pos[0]*scale;g.y=pos[1]*scale;
                     g.z=std::fmin(1.f,std::fmax(0.f,pos[2]))*65535.f;
@@ -271,7 +298,7 @@ void Renderer::flush(){}   // draws are issued immediately; nothing is batched o
 void Renderer::discard(){}
 
 void Renderer::clear(u32 flags,u32 c,float depth,u32,const i32* rects,u32 count){
-    if(state.target!=SCREEN){log_once(skippedTargets,"clear of a render target other than the screen");return;}
+    if(state.target!=SCREEN){log_once(skippedClears,"clear of a render target other than the screen");return;}
     begin_frame();
     const auto& v=state.viewport;
     const bool full=!rects||(count==1&&rects[0]<=int(v.x)&&rects[1]<=int(v.y)&&rects[2]>=int(v.x+v.width)&&rects[3]>=int(v.y+v.height));
@@ -297,10 +324,10 @@ void Renderer::clear(u32 flags,u32 c,float depth,u32,const i32* rects,u32 count)
     }
 }
 
-void Renderer::copy(u32,const i32*,u32,const i32*){log_once(skippedTargets,"copy() between surfaces");}
-bool Renderer::resample(u32,const i32*,u32,const i32*,const float*,u32,u32){log_once(skippedTargets,"resample()");return false;}
+void Renderer::copy(u32,const i32*,u32,const i32*){log_once(skippedCopies,"copy() between surfaces");}
+bool Renderer::resample(u32,const i32*,u32,const i32*,const float*,u32,u32){log_once(skippedResamples,"resample()");return false;}
 void Renderer::read(u32){}
-void Renderer::release(u32 id){auto it=textures.find(id);if(it==textures.end())return;std::free(it->second.data);textures.erase(it);}
+void Renderer::release(u32 id){auto it=textures.find(id);if(it==textures.end())return;textureBytes-=it->second.bytes;std::free(it->second.data);textures.erase(it);}
 void Renderer::present(u32 id){pending=id;++stats.frames;if(!defer)commit();}
 
 bool Renderer::commit(){
@@ -311,7 +338,8 @@ bool Renderer::commit(){
         sceDisplayWaitVblankStart();
         sceGuSwapBuffers();
         started=false;
-    }
+    }else sceDisplayWaitVblankStart();   // nothing drawn: still pace the loop to 60 Hz
+    evict_textures();++frameIndex;
     ++stats.presentations;return true;
 }
 }
