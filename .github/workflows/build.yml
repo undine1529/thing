@@ -1,0 +1,30 @@
+name: Build PSP
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: pspdev/pspdev:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update packages and try to install SDL3
+        run: |
+          psp-pacman -Syu --noconfirm || echo "pacman update failed"
+          psp-pacman -S --noconfirm sdl3 || echo "sdl3 package not found - see log"
+
+      - name: Build
+        run: |
+          make > build.log 2>&1 || (cat build.log; exit 1)
+          cat build.log
+
+      - name: Upload build output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: th14-psp
+          path: |
+            EBOOT.PBP
+            build.log
